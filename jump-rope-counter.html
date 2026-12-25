@@ -118,6 +118,29 @@
       transition: all .25s;
     }
 
+    .head-right { display: flex; align-items: center; gap: 8px; }
+    #btnTest {
+      font-size: .72rem; padding: 6px 11px; border-radius: 20px; cursor: pointer;
+      background: var(--card); color: var(--text); border: 1px solid var(--muted);
+    }
+    #testPanel {
+      display: none; position: fixed; inset: 0; z-index: 900; padding: 20px;
+      align-items: center; justify-content: center; background: rgba(0,0,0,.65);
+    }
+    .test-box {
+      display: flex; flex-direction: column; gap: 12px; width: min(340px, 100%);
+      padding: 20px; border-radius: var(--r); background: var(--card); font-size: .85rem; line-height: 1.6;
+    }
+    .test-box p { color: var(--sub); }
+    #testResult { color: var(--text); min-height: 1.6em; }
+    .test-btn {
+      display: block; width: 100%; padding: 11px; border-radius: 10px; border: none; cursor: pointer;
+      background: var(--accent); color: #07120e; font-size: .88rem; font-weight: 700; text-align: center;
+    }
+    .test-btn:disabled { opacity: .35; cursor: not-allowed; }
+    .test-btn.plain { background: transparent; color: var(--text); border: 1px solid var(--muted); }
+    #testFile { position: absolute; width: 1px; height: 1px; opacity: 0; }
+
     /* ══ ROW 2 · PROFILE PILLS ════════════════════════════════════════ */
     .profiles {
       display: flex;
@@ -312,7 +335,7 @@
       left: 40%;
       transition: left .12s;
     }
-    #meterPct { font-size: .68rem; color: var(--muted); min-width: 26px; text-align: right; }
+    #meterPct { font-size: .68rem; color: var(--muted); min-width: 44px; text-align: right; }
 
     /* ══ ROW 5 · SETTINGS ════════════════════════════════════════════ */
     .settings {
@@ -468,10 +491,25 @@
   <span id="toastMsg"></span>
 </div>
 
+<!-- recording test (fixed, outside grid flow) -->
+<div id="testPanel">
+  <div class="test-box">
+    <b>用錄音測試準確度</b>
+    <p>自己數好次數，再跟這裡的結果比較。錄音只在這台裝置上處理。</p>
+    <label class="test-btn">選擇錄音檔<input type="file" id="testFile" accept="audio/*,video/*"></label>
+    <button class="test-btn" id="btnSave" disabled></button>
+    <p id="testResult" role="status"></p>
+    <button class="test-btn plain" id="testClose">關閉</button>
+  </div>
+</div>
+
 <!-- ── Row 1: Header ─────────────────────────────────────── -->
 <header>
   <div class="app-title"><strong>跳繩</strong> 計數器</div>
-  <div id="freqBadge">2k–16kHz</div>
+  <div class="head-right">
+    <div id="freqBadge"></div>
+    <button id="btnTest">錄音測試</button>
+  </div>
 </header>
 
 <!-- ── Row 2: Activity profiles ──────────────────────────── -->
@@ -513,9 +551,9 @@
   <div class="setting-panel">
     <div class="s-label">
       <span class="s-name">靈敏度</span>
-      <span class="s-val" id="multVal">2.0×</span>
+      <span class="s-val" id="multVal">5.0</span>
     </div>
-    <input type="range" id="multSlider" min="1.0" max="8" value="2.0" step="0.1">
+    <input type="range" id="multSlider" min="1" max="8.5" value="5" step="0.1" aria-label="靈敏度，越高越靈敏">
   </div>
 
   <div class="settings-divider"></div>
@@ -540,122 +578,366 @@
 </div>
 
 <script>
-/* ═══════════════════════════════════════════════════════════════
-   Activity profiles — BiquadFilter HPF+LPF chain
-   Each profile targets the dominant frequency of its impact sound.
-   Breathing concentrates in 200–2000 Hz; jump rope thuds peak at
-   60–350 Hz, so band-limiting to that range rejects breath noise.
-═══════════════════════════════════════════════════════════════ */
+/* ═══ DETECTOR CORE ═══════════════════════════════════════════════
+   Pure signal code: no DOM, no Web Audio. The same source runs inside the
+   AudioWorklet, in the recording test, and in tests/rope-core.test.mjs.
+
+   1. STFT every 128 samples (2.7 ms) -> 9 bands -> dB above a per-band noise floor
+   2. Candidate = sudden rise in several bands at once that also dies away quickly
+   3. Rhythm: evenly spaced look-alike sounds lock a beat; they are then counted
+      retroactively. Once locked there is exactly one count per beat slot.
+   ═══════════════════════════════════════════════════════════════════ */
+/*CORE-BEGIN*/
+function RopeCore(fs, cfg) {
+  /* cfg: { w: 9 band weights, tMin, tMax (s), rhythm, tilt, sens: 1..10 } */
+  var N = 512, HOP = 128, dt = HOP / fs;
+  var EDGES = [60, 150, 300, 700, 1500, 3000, 5000, 8000, 11500, 16000], NB = 9;
+  var LAG = 4, PK = 8, LOOK = 16, HLEN = 64;
+  var i, b;
+
+  /* ---- FFT tables ---- */
+  var win = new Float64Array(N), re = new Float64Array(N), im = new Float64Array(N);
+  var cosT = new Float64Array(N / 2), sinT = new Float64Array(N / 2), rev = new Uint16Array(N);
+  for (i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N);
+  for (i = 0; i < N / 2; i++) { cosT[i] = Math.cos(2 * Math.PI * i / N); sinT[i] = -Math.sin(2 * Math.PI * i / N); }
+  for (i = 0; i < N; i++) { var r = 0; for (b = 0; b < 9; b++) if (i & (1 << b)) r |= 1 << (8 - b); rev[i] = r; }
+  function fft() {
+    var s, h, k, j, a, c, xr, xi, st;
+    for (s = 2; s <= N; s <<= 1) {
+      h = s >> 1; st = N / s;
+      for (k = 0; k < N; k += s) for (j = 0; j < h; j++) {
+        a = k + j; c = a + h;
+        xr = re[c] * cosT[j * st] - im[c] * sinT[j * st];
+        xi = re[c] * sinT[j * st] + im[c] * cosT[j * st];
+        re[c] = re[a] - xr; im[c] = im[a] - xi; re[a] += xr; im[a] += xi;
+      }
+    }
+  }
+  /* ---- bands (those above Nyquist are switched off) ---- */
+  var lo = [], hi = [], W = [], wSum = 0;
+  for (b = 0; b < NB; b++) {
+    lo[b] = Math.max(1, Math.round(EDGES[b] * N / fs));
+    hi[b] = Math.min(N / 2 - 1, Math.max(lo[b] + 1, Math.round(EDGES[b + 1] * N / fs)));
+    W[b] = EDGES[b + 1] < fs * 0.49 ? cfg.w[b] : 0; wSum += W[b];
+  }
+
+  var ring = new Float32Array(N), rp = 0, fill = 0, frame = 0;
+  var F = new Float64Array(NB).fill(-60);                 /* noise floor per band, dB */
+  var X = [], O = new Float64Array(HLEN), S = new Float64Array(HLEN), LV = new Float64Array(HLEN);
+  for (i = 0; i < HLEN; i++) X.push(new Float64Array(NB));
+
+  var cands = [], lock = null, lastLockEnd = -9;
+  var self = this;
+  self.total = 0; self.inferred = 0; self.lastHit = -9; self.level = 0; self.locked = false;
+  self.period = 0; self.tentative = 0; self.sens = cfg.sens || 5; self.hits = [];
+  self.mutedUntil = -1;
+
+  function minE() { return 9 - self.sens; }               /* dB of weighted rise a hit must show; sens 5 -> 4 dB */
+  function cosine(a, c) { var s = 0, k; for (k = 0; k < NB; k++) s += a[k] * c[k]; return s; }
+  function count(c, inferred) {
+    if (c && c.counted) return;
+    if (c) c.counted = true;
+    self.total++; if (inferred) self.inferred++;
+    self.hits.push(inferred || c.t); if (self.hits.length > 4000) self.hits.shift();
+  }
+
+  /* ---- one STFT frame ---- */
+  function step() {
+    var k, b, p, x, s = 0, o = 0, lv = 0, m = frame % HLEN, now = frame * dt;
+    for (k = 0; k < N; k++) { re[rev[k]] = ring[(rp + k) % N] * win[k]; im[rev[k]] = 0; }
+    fft();
+    var fast = frame * dt < 0.6 ? 6 : 1, cur = X[m];
+    var p1 = X[(m - LAG + HLEN) % HLEN], p2 = X[(m - LAG - 1 + HLEN) % HLEN];
+    for (b = 0; b < NB; b++) {
+      p = 0; for (k = lo[b]; k < hi[b]; k++) p += re[k] * re[k] + im[k] * im[k];
+      x = Math.max(-95, 10 * Math.log10(p / (N * N * 0.1) + 1e-12));
+      if (frame === 4) F[b] = x;
+      F[b] += (x > F[b] ? 0.04 : -0.06) * fast;           /* quantile tracker: never gated, so it can't get stuck */
+      cur[b] = Math.max(0, x - F[b] - 2 - 9 / Math.sqrt(Math.max(1, hi[b] - lo[b])));   /* narrow bands fluctuate more */
+      s += W[b] * cur[b]; lv += W[b] * x;
+      o += W[b] * Math.max(0, cur[b] - Math.max(p1[b], p2[b]));
+    }
+    S[m] = s / wSum; LV[m] = lv / wSum; O[m] = frame < 20 ? 0 : o / wSum; self.level = S[m];
+    if (frame > LOOK + PK + 20) pick(frame - LOOK, now);
+    expire(now); frame++;
+  }
+
+  /* ---- candidate: local novelty maximum, looked at again 43 ms later for its decay ---- */
+  function pick(f, now) {
+    var m = f % HLEN, v = O[m], k, b;
+    if (v < 1.5) return;
+    for (k = 1; k <= PK; k++) if (O[(m - k + HLEN) % HLEN] > v || O[(m + k) % HLEN] >= v) return;
+    var pk = 0, at = m;
+    for (k = 0; k <= 4; k++) if (S[(m + k) % HLEN] > pk) { pk = S[(m + k) % HLEN]; at = (m + k) % HLEN; }
+    var end = (S[(m + LOOK) % HLEN] + S[(m + LOOK - 1) % HLEN] + S[(m + LOOK - 2) % HLEN]) / 3;
+    var decay = Math.min(1, Math.max(0, (pk - end) / Math.min(10, 0.6 * v)));
+    var vec = new Float64Array(NB), nn = 0;
+    for (b = 1; b < NB; b++) { vec[b] = X[at][b]; nn += vec[b] * vec[b]; }
+    nn = Math.sqrt(nn) || 1; for (b = 1; b < NB; b++) vec[b] /= nn;
+    /* tilt: rope on floor is bright; knocks, footfalls and voices put their energy low */
+    var tilt = 1, tl = 0;
+    if (cfg.tilt) {
+      var hs = 0, hn = 0;
+      for (b = 5; b < NB; b++) if (W[b]) { hs += vec[b]; hn++; }
+      if (hn) { hs = hs / hn / ((vec[1] + vec[2] + vec[3]) / 3 + 0.01); tl = Math.log(hs + 0.01); tilt = Math.min(1, Math.max(0, (hs - cfg.tilt) / 0.3)); }
+    }
+    var c = { t: f * dt, e: v * decay * tilt, vec: vec, lv: LV[at], tl: tl, lw: X[at][1] + X[at][2], nodes: [], counted: false };
+    if (c.t < self.mutedUntil || c.e < Math.min(1.5, minE() * 0.4)) return;
+    if (!cfg.rhythm) {
+      if (c.e >= minE() && c.t - self.lastHit >= cfg.tMin) { self.lastHit = c.t; count(c); }
+      return;
+    }
+    cands.push(c);
+    while (cands.length && c.t - cands[0].t > 6 * cfg.tMax) cands.shift();
+    if (cands.length > 60) cands.shift();
+    link(c); if (lock) track(c); search(c);
+  }
+
+  /* ---- rhythm search: longest evenly spaced chain of look-alike sounds ending at c ---- */
+  function link(c) {
+    var i, j, k, p, q, T, best, nd, sim;
+    if (c.e < minE() * 0.7) return;
+    for (i = cands.length - 2; i >= 0; i--) {
+      p = cands[i]; T = c.t - p.t;
+      if (T > cfg.tMax) break;
+      if (T < cfg.tMin || p.e < minE() * 0.7) continue;
+      sim = cosine(c.vec, p.vec);
+      if (sim < 0.65 || Math.abs(c.lv - p.lv) > 14) continue;
+      best = null;
+      for (j = 0; j < p.nodes.length; j++) {
+        q = p.nodes[j];
+        if (Math.abs(q.T - T) > 0.14 * q.T) continue;
+        if (!best || q.len > best.len || (q.len === best.len && q.ev > best.ev)) best = q;
+      }
+      nd = best ? { c: c, prev: best, len: best.len + 1, T: 0.5 * best.T + 0.5 * T, ev: best.ev + c.e, dev: best.dev + Math.pow((T - best.T) / best.T, 2), sim: best.sim + sim }
+                : { c: c, prev: { c: p, prev: null }, len: 2, T: T, ev: p.e + c.e, dev: 0, sim: sim };
+      c.nodes.push(nd);
+    }
+  }
+  function members(nd, max) { var a = []; while (nd && a.length < max) { a.push(nd.c); nd = nd.prev; } return a.reverse(); }
+
+  function search(c) {
+    var K = c.t - lastLockEnd < 3 ? 4 : 5, i, nd, best = null, bestQ = 0, ten = 0;
+    for (i = 0; i < c.nodes.length; i++) {
+      nd = c.nodes[i];
+      if (nd.len < 3) continue;
+      var a = members(nd, 8), n = a.length, tot = 0, ev = 0, k, mx = 0;
+      for (k = 0; k < n; k++) ev += a[k].e;
+      for (k = 0; k < cands.length; k++) if (cands[k].t >= a[0].t) tot += cands[k].e;
+      var T = (a[n - 1].t - a[0].t) / (n - 1), dv = 0;
+      for (k = 1; k < n; k++) dv += Math.pow((a[k].t - a[k - 1].t) / T - 1, 2);
+      dv = Math.sqrt(dv / (n - 1));
+      var purity = ev / tot, q = purity * (1 - 4 * dv);
+      if (purity > 0.5 && dv < 0.1) ten = Math.max(ten, a.filter(function (x) { return !x.counted; }).length);
+      if (nd.len >= K && (K < 5 || c.t - members(nd, 99)[0].t > 1.2) && ev / n > minE() && purity > 0.55 && dv < 0.09 && q > bestQ) { bestQ = q; best = { a: members(nd, 99), T: T, ev: ev / n, purity: purity }; }
+    }
+    self.tentative = lock ? 0 : ten;
+    if (!best) return;
+    if (lock) {                                            /* switch only for a clearly different tempo */
+      var r = best.T / lock.T; if (r > 0.75 && r < 1.3) return;
+      if (r >= 1.3 || best.purity < 0.55 || best.ev < 0.6 * lock.ref || cosine(mean(best.a), lock.vec) < 0.9 || best.a.length < 6) return;
+    }
+    var alt = alternates(best.a);
+    if (alt >= 0) {                                        /* A-B-A-B: rope and landing, one jump each pair */
+      if (lock) return;
+      best.a = best.a.filter(function (x, j) { return j % 2 === alt; });
+      if (best.a.length < 3) return;
+      best.T *= 2; best.ev = best.a.reduce(function (s, x) { return s + x.e; }, 0) / best.a.length;
+    }
+    extendBack(best);
+    for (i = 0; i < best.a.length; i++) count(best.a[i]);
+    var z = best.a[best.a.length - 1];
+    lock = { run: best.a.slice(-16), n: best.a.length, T: best.T, last: z.t, ref: best.ev, vec: mean(best.a), lv: best.a.reduce(function (s, x) { return s + x.lv; }, 0) / best.a.length, q: z.e, gap: null, prevLast: z.t - best.T, prevT: best.T };
+    self.lastHit = z.t; self.tentative = 0;
+  }
+  /* are odd and even members two different sounds? returns the index (0/1) of the brighter set, or -1 */
+  function alternates(a) {
+    if (a.length < 8) return -1;
+    if (a.length > 12) a = a.slice(a.length - 12 - (a.length % 2));   /* even offset keeps parity */
+    var f = [function (i) { return a[i].tl; }, function (i) { return a[i].lv / 3; }, function (i) { return a[i].lw / 5; },
+             function (i) { return i ? (a[i].t - a[i - 1].t) / ((a[a.length - 1].t - a[0].t) / (a.length - 1)) * 2 : null; }];
+    var chi = 0, k, i, g, m, v, n, x, br = [0, 0];
+    for (k = 0; k < f.length; k++) {
+      m = [0, 0]; v = 0; n = [0, 0];
+      for (i = 0; i < a.length; i++) { x = f[k](i); if (x !== null) { m[i % 2] += x; n[i % 2]++; } }
+      m[0] /= n[0]; m[1] /= n[1];
+      for (i = 0; i < a.length; i++) { x = f[k](i); if (x !== null) v += Math.pow(x - m[i % 2], 2); }
+      v = Math.sqrt(v / (n[0] + n[1] - 2) * (1 / n[0] + 1 / n[1])) + 0.01;
+      g = Math.abs(m[0] - m[1]);
+      if (g > 0.1) chi += Math.min(60, g * g / v / v);
+      if (k === 0) br = m;
+    }
+    return chi > 16 ? (br[0] >= br[1] ? 0 : 1) : -1;
+  }
+  /* the first jumps are uneven: walk back from the chain with a wider tolerance */
+  function extendBack(ch) {
+    var v = mean(ch.a), T = ch.T, head = ch.a[0], i, p, d, pick;
+    for (;;) {
+      pick = null;
+      for (i = 0; i < cands.length && cands[i].t < head.t; i++) {
+        p = cands[i]; d = (head.t - p.t) / T;
+        if (p.counted || Math.abs(d - 1) > 0.3 || p.e < 0.45 * ch.ev || cosine(p.vec, v) < 0.88) continue;
+        if (!pick || Math.abs(d - 1) < Math.abs((head.t - pick.t) / T - 1)) pick = p;
+      }
+      if (!pick) return;
+      ch.a.unshift(pick); T = 0.5 * T + 0.5 * (head.t - pick.t); head = pick;
+    }
+  }
+  function mean(a) {
+    var v = new Float64Array(NB), k, i, n = 0;
+    for (i = 0; i < a.length; i++) for (k = 0; k < NB; k++) v[k] += a[i].vec[k];
+    for (k = 0; k < NB; k++) n += v[k] * v[k]; n = Math.sqrt(n) || 1;
+    for (k = 0; k < NB; k++) v[k] /= n; return v;
+  }
+
+  /* ---- locked: one count per beat slot ---- */
+  function track(c) {
+    if (c.counted) return;
+    var L = lock, d = c.t - L.last, r = d / L.T, sim = cosine(c.vec, L.vec), k;
+    var q = c.e * Math.min(1, Math.max(0, (sim - 0.45) / 0.25)) * Math.min(1, Math.max(0, (20 - Math.abs(c.lv - L.lv)) / 8));
+    if (r < 0.4) {                                         /* same slot: a better match replaces, never adds */
+      var rp = (c.t - L.prevLast) / L.prevT;
+      if (q > 1.5 * L.q && Math.abs(rp - 1) < 0.3) { L.last = c.t; L.q = q; L.T = clampT(L.prevT + 0.3 * (c.t - L.prevLast - L.prevT)); c.counted = true; self.lastHit = c.t; }
+      return;
+    }
+    var need = L.ref * (0.42 - 0.03 * self.sens);          /* on the beat, a weaker sound is enough */
+    if (L.gap && c.t - L.gap.t > 0.5 * L.T) {              /* the sound after a silent beat stands only if the rhythm goes on */
+      var g = L.gap, d2 = c.t - g.t;
+      if (Math.abs(d2 / L.T - 1) < 0.2 && q > need) { count(null, (L.last + g.t) / 2); count(g); L.last = g.t; L.gap = null; d = d2; r = d / L.T; }
+      else if (Math.abs(d2 / (g.t - L.last) - 1) < 0.1 && Math.abs(d2 / L.T - 2) < 0.24 && q > need) { count(g); L.last = g.t; L.T = clampT(d2); L.gap = null; d = d2; r = 1; }
+    }
+    if (Math.abs(r - 1) < 0.28 && q > need) {
+      L.prevLast = L.last; L.prevT = L.T; L.T = clampT(L.T + 0.3 * (d - L.T)); L.gap = null;
+    } else {
+      if (!L.gap && Math.abs(r - 2) < 0.24 && q > need * 1.3) L.gap = c;
+      return;
+    }
+    L.last = c.t; L.q = q; L.ref += 0.15 * (Math.min(c.e, 2 * L.ref) - L.ref); L.lv += 0.15 * (c.lv - L.lv);
+    for (k = 0; k < NB; k++) L.vec[k] += 0.1 * (c.vec[k] - L.vec[k]);
+    count(c); self.lastHit = c.t;
+    L.run.push(c); L.n++; if (L.run.length > 16) L.run.shift();
+    if (L.n >= 8 && L.n <= 16 && !L.folded) {              /* early re-check with more evidence than at lock time */
+      var alt = alternates(L.run);
+      if (alt >= 0) {
+        var keep = L.run.filter(function (x, j) { return j % 2 === alt; }), z = keep[keep.length - 1];
+        self.total -= L.run.length - keep.length; self.hits = self.hits.filter(function (t) { return !L.run.some(function (x) { return x.t === t && keep.indexOf(x) < 0; }); });
+        L.run.forEach(function (x) { if (keep.indexOf(x) < 0) x.counted = false; });   /* a wrong fold can be undone */
+        L.run = keep; L.T = clampT(2 * L.T); L.last = z.t; L.q = z.e; L.vec = mean(keep); L.folded = true;
+        L.prevLast = z.t - L.T; L.prevT = L.T; self.lastHit = z.t;
+      }
+    }
+  }
+  function clampT(T) { return Math.min(cfg.tMax, Math.max(cfg.tMin, T)); }
+  function expire(now) {
+    if (lock && now - (lock.gap ? lock.gap.t : lock.last) > (lock.gap ? 2.15 : 2.35) * lock.T + LOOK * dt) { lock = null; lastLockEnd = now; }
+    if (!lock && self.tentative && cands.length && now - cands[cands.length - 1].t > cfg.tMax) self.tentative = 0;
+    self.locked = !!lock; self.period = lock ? lock.T : 0;
+  }
+
+  self.time = function () { return frame * dt; };
+  self.breakRhythm = function () { lock = null; cands = []; self.tentative = 0; lastLockEnd = -9; self.locked = false; };
+  self.process = function (buf) {
+    for (var i = 0; i < buf.length; i++) {
+      ring[rp] = buf[i]; rp = (rp + 1) % N;
+      if (++fill === HOP) { fill = 0; step(); }
+    }
+  };
+}
+/*CORE-END*/
+
+/* Runs on the audio thread, so no sample is skipped and the UI can't delay it */
+function workletSource() {
+  return RopeCore.toString() + '\n' +
+  'registerProcessor("rope", class extends AudioWorkletProcessor {' +
+  ' constructor(o){ super(); this.c = new RopeCore(sampleRate, o.processorOptions); this.on = true; this.n = 0; this.pcm = new Float32Array(4096); this.p = 0;' +
+  '  this.port.onmessage = e => { const m = e.data; if (m.sens) this.c.sens = m.sens; if (m.mute) this.c.mutedUntil = this.c.time() + m.mute; if ("on" in m) { this.on = m.on; this.c.breakRhythm(); } }; }' +
+  ' process(inp){ const x = inp[0] && inp[0][0]; if (!x || !this.on) return true; this.c.process(x);' +
+  '  this.pcm.set(x, this.p); this.p += x.length; let pcm = null; if (this.p >= 4096) { pcm = this.pcm; this.pcm = new Float32Array(4096); this.p = 0; }' +
+  '  if (++this.n % 8 === 0 || pcm) this.port.postMessage(Object.assign(snapshot(this.c), { pcm }), pcm ? [pcm.buffer] : []);' +
+  '  return true; } });\n' + snapshot.toString();
+}
+function snapshot(c) {
+  return { total: c.total, inferred: c.inferred, tentative: c.tentative, locked: c.locked, period: c.period, level: c.level, time: c.time(), lastHit: c.lastHit };
+}
+
+/* ═══ ACTIVITY PROFILES ═══════════════════════════════════════════
+   w: weight per band 60|150|300|700|1.5k|3k|5k|8k|11.5k|16k Hz
+   silence: seconds without a hit before the last one is dropped */
 var PROFILES = [
-  { id:'jumprope', icon:'🪢', label:'跳繩',    low:2000, high:16000, hz:'2k–16kHz',          dual:false, hiLow:0,    hiHigh:0     },
-  { id:'running',  icon:'🏃', label:'跑步',    low:40,  high:200,  hz:'40–200Hz',          dual:false, hiLow:0,    hiHigh:0     },
-  { id:'jumping',  icon:'⬆️', label:'跳躍',    low:50,  high:320,  hz:'50–320Hz',          dual:false, hiLow:0,    hiHigh:0     },
-  { id:'clapping', icon:'👏', label:'拍手',    low:700, high:5000, hz:'700–5kHz',          dual:false, hiLow:0,    hiHigh:0     },
-  { id:'situp',    icon:'💪', label:'仰臥起坐', low:30,  high:180,  hz:'30–180Hz',          dual:false, hiLow:0,    hiHigh:0     },
-  { id:'wide',     icon:'🔊', label:'通用',    low:20,  high:18000,hz:'全頻',               dual:false, hiLow:0,    hiHigh:0     },
+  { id:'jumprope', icon:'🪢', label:'跳繩',     hz:'節奏鎖定', w:[0,0,0,.2,.5,1,1,1,.8],  tMin:.13, tMax:1.25, rhythm:true,  tilt:.3, silence:1.8 },
+  { id:'running',  icon:'🏃', label:'跑步',     hz:'節奏鎖定', w:[1,1,.8,.5,.3,.3,.2,0,0], tMin:.22, tMax:1.0,  rhythm:true,  tilt:0,  silence:1.8 },
+  { id:'jumping',  icon:'⬆️', label:'跳躍',     hz:'逐聲計數', w:[1,1,.8,.4,.2,.2,0,0,0],  tMin:.30, tMax:3,    rhythm:false, tilt:0,  silence:3 },
+  { id:'clapping', icon:'👏', label:'拍手',     hz:'逐聲計數', w:[0,0,.2,.8,1,1,.8,.5,.2], tMin:.11, tMax:3,    rhythm:false, tilt:0,  silence:1.8 },
+  { id:'situp',    icon:'💪', label:'仰臥起坐', hz:'逐聲計數', w:[1,1,1,.4,.2,0,0,0,0],    tMin:.80, tMax:8,    rhythm:false, tilt:0,  silence:8 },
+  { id:'wide',     icon:'🔊', label:'通用',     hz:'逐聲計數', w:[.5,1,1,1,1,1,1,1,.5],    tMin:.11, tMax:3,    rhythm:false, tilt:0,  silence:1.8 }
 ];
 var activeProfile = PROFILES[0];
 
-/* Build profile pills */
-var profileRow = document.getElementById('profileRow');
-PROFILES.forEach(function(p) {
-  var btn = document.createElement('button');
-  btn.className = 'pill' + (p.id === activeProfile.id ? ' active' : '');
-  btn.innerHTML = '<span class="icon">' + p.icon + '</span>' + p.label;
-  btn.addEventListener('click', function() {
-    if (activeProfile.id === p.id) return;
-    activeProfile = p;
-    document.querySelectorAll('.pill').forEach(function(b){ b.classList.remove('active'); });
-    btn.classList.add('active');
-    document.getElementById('freqBadge').textContent = p.hz;
-    applyFilters();
-    bgRMS = 0.02; bgHi = 0.02; bgSF = 0.001; peakRMS = 0;
-    prevFreqLo = null; lastHighMs = 0; lastSlopeHighMs = 0;
-    hitHistory = []; DEBOUNCE = 150;
-    showToast(p.icon + ' ' + p.label + '　' + p.hz, 'info', 2200);
-  });
-  profileRow.appendChild(btn);
-});
-
-/* ── Audio state ───────────────────────────────────────────── */
-var audioCtx, analyser, hpf, lpf, rafId;
-var analyserHi = null, hpfHi = null, lpfHi = null;
-var state = 'idle';
-var confirmed = 0, hasPending = false, pendingTimer = null;
-var lastHit = 0, aboveThresh = false, targetDone = false;
-var rawRMS = 0, dispRMS = 0, bgRMS = 0.02, peakRMS = 0;
-var bgHi = 0.02, lastHighMs = 0, lastSlopeHighMs = 0;
-var prevFreqLo = null, freqBufLo = null, bgSF = 0.001;
-var hitHistory = [];
-var peakRmsHit = 0;
-var bufTimeLo = null, bufTimeHi = null;  /* pre-allocated — eliminates GC pauses */
-
-/* BG_UP < BG_DOWN: noise floor rises slowly (ignores transients) but falls quickly.
-   Classic VAD / onset-detection literature recommendation (Böck 2013, PMC9783232). */
-var BG_UP = 0.008, BG_DOWN = 0.018, DISP_A = 0.35;
-var ABS_FLOOR = 0.003, SILENCE = 1800, DEBOUNCE = 100, CIRC = 553;
-var HIGH_WIN = 500, HI_MULT = 1.6;
-var SF_MULT = 1.5, FREQ_FLOOR = -80, REARM_RATIO = 0.45;
-var DEBOUNCE_MIN = 60, DEBOUNCE_MAX = 400;
+/* ── State ─────────────────────────────────────────────────── */
+var state = 'idle', audioCtx = null, stream = null, node = null, localCore = null, wakeLock = null;
+var snap = null;               /* latest detector snapshot */
+var base = 0;                  /* counts carried over from an earlier detector (profile change) */
+var dropped = 0;               /* last sounds removed because the rope stopped */
+var settledAt = -9;            /* lastHit that is already settled (dropped, or kept at the goal) */
+var targetDone = false, session = 0;
+var rec = [], recLen = 0, recRate = 48000, REC_SECONDS = 180;
+var CIRC = 553;
 
 /* ── DOM ────────────────────────────────────────────────────── */
-var elNum     = document.getElementById('countNum');
-var elCentre  = document.getElementById('centreMsg');
-var elDot     = document.getElementById('dot');
-var elStatus  = document.getElementById('statusTxt');
-var elMeter   = document.getElementById('meterFill');
-var elMeterPc = document.getElementById('meterPct');
-var elThLine  = document.getElementById('threshLine');
-var elMultSl  = document.getElementById('multSlider');
-var elMultVal = document.getElementById('multVal');
-var elTarget  = document.getElementById('targetIn');
-var elTargetH = document.getElementById('targetHint');
-var elTargetN = document.getElementById('targetNum');
-var elRing    = document.getElementById('ringFill');
-var elFlash   = document.getElementById('flash');
-var elToast   = document.getElementById('toast');
-var elToastMsg= document.getElementById('toastMsg');
-var elFreqBdg = document.getElementById('freqBadge');
-var btnGo     = document.getElementById('btnGo');
-var btnHold   = document.getElementById('btnHold');
-var btnEnd    = document.getElementById('btnEnd');
-var toastTimer;
+function $(id) { return document.getElementById(id); }
+var elNum = $('countNum'), elCentre = $('centreMsg'), elDot = $('dot'), elStatus = $('statusTxt'),
+    elMeter = $('meterFill'), elMeterPc = $('meterPct'), elThLine = $('threshLine'),
+    elSens = $('multSlider'), elSensVal = $('multVal'), elTarget = $('targetIn'),
+    elTargetH = $('targetHint'), elTargetN = $('targetNum'), elRing = $('ringFill'),
+    elFlash = $('flash'), elToast = $('toast'), elToastMsg = $('toastMsg'),
+    btnGo = $('btnGo'), btnHold = $('btnHold'), btnEnd = $('btnEnd'), toastTimer;
 
-/* ── Toast ─────────────────────────────────────────────────── */
+function sens() { return parseFloat(elSens.value); }
+function coreConfig() {
+  var p = activeProfile;
+  return { w: p.w, tMin: p.tMin, tMax: p.tMax, rhythm: p.rhythm, tilt: p.tilt, sens: sens() };
+}
+
+/* ── Profile pills ─────────────────────────────────────────── */
+PROFILES.forEach(function (p) {
+  var btn = document.createElement('button');
+  btn.className = 'pill' + (p === activeProfile ? ' active' : '');
+  btn.innerHTML = '<span class="icon">' + p.icon + '</span>' + p.label;
+  btn.addEventListener('click', function () {
+    if (activeProfile === p) return;
+    settleLast(); base = shown(); dropped = 0; snap = null; settledAt = -9;
+    activeProfile = p;
+    document.querySelectorAll('.pill').forEach(function (b) { b.classList.remove('active'); });
+    btn.classList.add('active');
+    $('freqBadge').textContent = p.hz;
+    if (audioCtx) attachDetector().catch(micFailed);
+    display();
+  });
+  $('profileRow').appendChild(btn);
+});
+
+/* ── Toast / centre message ─────────────────────────────────── */
 function showToast(msg, type, ms) {
-  elToastMsg.innerHTML = msg;
-  elToast.className = type || '';
-  elToast.style.display = 'block';
-  clearTimeout(toastTimer);
-  if (ms) toastTimer = setTimeout(hideToast, ms);
+  elToastMsg.innerHTML = msg; elToast.className = type || ''; elToast.style.display = 'block';
+  clearTimeout(toastTimer); if (ms) toastTimer = setTimeout(hideToast, ms);
 }
 function hideToast() { elToast.style.display = 'none'; }
-document.getElementById('toastClose').addEventListener('click', hideToast);
-
-/* ── Centre message inside ring ─────────────────────────────── */
+$('toastClose').addEventListener('click', hideToast);
 function showCentre(html, cls) {
-  elNum.style.display = 'none';
-  elCentre.innerHTML = html; elCentre.className = cls || '';
-  elCentre.style.display = 'block';
+  elNum.style.display = 'none'; elCentre.innerHTML = html; elCentre.className = cls || ''; elCentre.style.display = 'block';
 }
-function hideCentre() {
-  elCentre.style.display = 'none'; elNum.style.display = '';
-}
+function hideCentre() { elCentre.style.display = 'none'; elNum.style.display = ''; }
 
-/* ── Status dot ─────────────────────────────────────────────── */
-function setStatus(s) {
-  var cls = { idle:'', running:'on', paused:'hold', done:'off' };
-  elDot.className = 'dot ' + (cls[s] || '');
-  var lbl = { idle:'待機', running:'偵測中', paused:'暫停', done:'完成' };
-  elStatus.textContent = lbl[s] || s;
-}
-
-/* ── Button sync ────────────────────────────────────────────── */
-function syncBtns() {
-  btnGo.disabled   = (state === 'running' || state === 'done');
-  btnHold.disabled = (state !== 'running');
-  btnEnd.disabled  = (state === 'idle' || state === 'done');
-  btnGo.textContent = state === 'paused' ? '繼續' : '開始';
+/* ── Status + buttons ───────────────────────────────────────── */
+function setState(s) {
+  state = s;
+  elDot.className = 'dot ' + ({ running: 'on', paused: 'hold', done: 'off' }[s] || '');
+  elStatus.textContent = { idle: '待機', starting: '啟動中', running: '聆聽中', paused: '暫停', done: '完成' }[s];
+  btnGo.disabled = s === 'running' || s === 'starting';
+  btnHold.disabled = s !== 'running';
+  btnEnd.disabled = s === 'idle' || s === 'done' || s === 'starting';
+  btnGo.textContent = s === 'paused' ? '繼續' : s === 'starting' ? '請求中…' : '開始';
+  if (s !== 'running') { elMeter.style.width = '0%'; elMeterPc.textContent = '–'; }
 }
 
 /* ── Fit count font to 90% of ring inner area ───────────────── */
@@ -663,332 +945,215 @@ var _ringPx = 0;
 function fitCount(n) {
   if (!_ringPx) {
     var rw = document.querySelector('.ring-wrap');
-    if (rw && rw.offsetWidth > 10) _ringPx = rw.offsetWidth;
-    else return;
+    if (rw && rw.offsetWidth > 10) _ringPx = rw.offsetWidth; else return;
   }
-  var inner = _ringPx * 0.835;          /* clear inner diameter */
-  var digits = String(n || 0).length;
-  /* height: 82% of inner; width: 88% of inner / digit count / char-aspect(0.60) */
-  var fs = Math.min(inner * 0.82, inner * 0.88 / digits / 0.60);
-  elNum.style.fontSize = Math.max(Math.round(fs), 36) + 'px';
+  var inner = _ringPx * 0.835, digits = String(n || 0).length;
+  elNum.style.fontSize = Math.max(Math.round(Math.min(inner * 0.82, inner * 0.88 / digits / 0.60)), 36) + 'px';
 }
-window.addEventListener('resize', function() { _ringPx = 0; });
+window.addEventListener('resize', function () { _ringPx = 0; display(); });
 
-/* ── Ring + count display ───────────────────────────────────── */
+/* ── Count ──────────────────────────────────────────────────── */
+function shown() { return Math.max(0, base + (snap ? snap.total : 0) - dropped); }
+function target() { return parseInt(elTarget.value, 10) || 0; }
+function lastIsOpen() { return !!snap && snap.total > 0 && snap.lastHit > settledAt; }
+/* The rope stopped: the last sound does not count */
+function settleLast() { if (lastIsOpen()) { dropped++; settledAt = snap.lastHit; } }
+
 function display() {
-  var n   = confirmed + (hasPending ? 1 : 0);
-  var tgt = parseInt(elTarget.value, 10) || 0;
-  var done = tgt > 0 && n >= tgt;
-  fitCount(n);
-  elNum.textContent = n;
-  elNum.className   = done ? 'complete' : hasPending ? 'pending' : '';
-  if (tgt > 0) {
-    elTargetH.style.display = ''; elTargetN.textContent = tgt;
-    elRing.style.strokeDashoffset = CIRC * (1 - Math.min(n / tgt, 1));
-    elRing.className = 'ring-fill' + (done ? ' gold' : '');
-  } else {
-    elTargetH.style.display = 'none';
-    elRing.style.strokeDashoffset = CIRC;
-    elRing.className = 'ring-fill';
+  var maybe = state === 'running' && snap && !snap.locked ? snap.tentative : 0;
+  var n = shown() + maybe, tgt = target(), done = tgt > 0 && targetDone;
+  fitCount(n); elNum.textContent = n;
+  elNum.className = done ? 'complete' : (maybe || (state === 'running' && lastIsOpen())) ? 'pending' : '';
+  elTargetH.style.display = tgt > 0 ? 'block' : 'none'; elTargetN.textContent = tgt;
+  elRing.style.strokeDashoffset = tgt > 0 ? CIRC * (1 - Math.min(shown() / tgt, 1)) : CIRC;
+  elRing.setAttribute('class', 'ring-fill' + (done ? ' gold' : ''));
+}
+
+function onSnapshot(m) {
+  if (m.pcm) keepAudio(m.pcm);
+  if (state !== 'running') return;
+  var before = snap ? snap.total : 0;
+  snap = m;
+  if (m.total > before) { elFlash.className = 'on'; setTimeout(function () { elFlash.className = ''; }, 90); }
+  if (lastIsOpen() && m.time - m.lastHit > activeProfile.silence) settleLast();
+  if (target() > 0 && !targetDone && shown() >= target()) {
+    targetDone = true; settledAt = m.lastHit;              /* the goal jump stands */
+    send({ mute: 0.15 }); bell();
   }
+  var pct = Math.min(100, m.level / 30 * 100);
+  elMeter.style.width = pct + '%';
+  elThLine.style.left = Math.min(98, (9 - sens() + 1) / 30 * 100) + '%';
+  elStatus.textContent = m.locked ? '已鎖定節奏' : m.tentative ? '找節奏中' : '聆聽中';
+  elMeterPc.textContent = m.locked ? Math.round(60 / m.period) + '/分' : '–';
+  display();
 }
 
 /* ── Bell ────────────────────────────────────────────────────── */
 function bell() {
-  try {
-    var c = new (window.AudioContext || window.webkitAudioContext)();
-    var t = c.currentTime;
-    [[880,.5,2.5],[1760,.3,1.8],[2640,.2,1.2],[1174,.25,2]].forEach(function(x){
-      var o = c.createOscillator(), g = c.createGain();
-      o.type = 'sine'; o.frequency.value = x[0];
-      g.gain.setValueAtTime(x[1], t);
-      g.gain.exponentialRampToValueAtTime(.001, t+x[2]);
-      o.connect(g); g.connect(c.destination);
-      o.start(t); o.stop(t+x[2]);
-    });
-    setTimeout(function(){ c.close(); }, 3500);
-  } catch(e) {}
-}
-
-/* ── Flash ────────────────────────────────────────────────────── */
-function doFlash() {
-  elFlash.className = 'on';
-  setTimeout(function(){ elFlash.className = ''; }, 90);
-}
-
-/* ── Pending hit logic ──────────────────────────────────────── */
-function clearPending() { clearTimeout(pendingTimer); hasPending = false; }
-
-function schedSilence() {
-  clearTimeout(pendingTimer);
-  pendingTimer = setTimeout(function() {
-    if (state === 'running' && hasPending) { hasPending = false; display(); }
-  }, SILENCE);
-}
-
-/* ── Adaptive debounce ─────────────────────────────────────── */
-function updateAdaptiveDebounce(now) {
-  hitHistory.push(now);
-  if (hitHistory.length > 9) hitHistory.shift();
-  if (hitHistory.length >= 4) {
-    var ivls = [];
-    for (var h = 1; h < hitHistory.length; h++) ivls.push(hitHistory[h] - hitHistory[h-1]);
-    ivls.sort(function(a, b){ return a - b; });
-    var median = ivls[Math.floor(ivls.length / 2)];
-    /* debounce = 40% of estimated inter-hit interval, clamped to safe range */
-    DEBOUNCE = Math.max(DEBOUNCE_MIN, Math.min(DEBOUNCE_MAX, Math.round(median * 0.40)));
-  }
-}
-
-function registerHit() {
-  var now = Date.now();
-  if (now - lastHit < DEBOUNCE) return;
-  lastHit = now;
-  updateAdaptiveDebounce(now);
-  if (hasPending) confirmed++;
-  hasPending = true;
-  var tgt = parseInt(elTarget.value, 10) || 0;
-  if (tgt > 0 && confirmed + 1 >= tgt && !targetDone) { targetDone = true; bell(); }
-  doFlash(); display(); schedSilence();
-}
-
-/* ── Meter update ─────────────────────────────────────────── */
-function updateMeter(dynThresh) {
-  var scale = 0.4 / Math.max(dynThresh, ABS_FLOOR);
-  var pct   = Math.min(dispRMS   * scale * 100, 100);
-  var thPct = Math.min(dynThresh * scale * 100, 100);
-  elMeter.style.width   = pct + '%';
-  elMeterPc.textContent = Math.round(pct) + '%';
-  elThLine.style.left   = thPct + '%';
-}
-
-/* ── Detection loop ─────────────────────────────────────────── */
-function loop() {
-  if (state !== 'running') return;
-
-  /* Time-domain RMS — pre-allocated buffers, zero GC pressure */
-  analyser.getFloatTimeDomainData(bufTimeLo);
-  var sq = 0;
-  for (var i = 0; i < bufTimeLo.length; i++) sq += bufTimeLo[i] * bufTimeLo[i];
-  rawRMS = Math.sqrt(sq / bufTimeLo.length);
-
-  /* High band */
-  var rawHi = 0;
-  if (analyserHi && bufTimeHi) {
-    analyserHi.getFloatTimeDomainData(bufTimeHi);
-    sq = 0;
-    for (var j = 0; j < bufTimeHi.length; j++) sq += bufTimeHi[j] * bufTimeHi[j];
-    rawHi = Math.sqrt(sq / bufTimeHi.length);
-  }
-
-  dispRMS += DISP_A * (rawRMS - dispRMS);
-
-  /* Compute threshold first using previous-frame bgRMS (1-frame delay is acceptable).
-     This lets background tracking use the CURRENT 'above' flag, not the stale
-     aboveThresh — fixes bgSF inflation from rearm frames.                  */
-  var mult = parseFloat(elMultSl.value);
-  var dynThresh = Math.max(bgRMS * mult, ABS_FLOOR);
-  var above = rawRMS > dynThresh;
-
-  /* Background tracking — only when signal is genuinely below threshold.
-     BG_UP < BG_DOWN so the noise floor rises slowly (ignores transients)
-     but falls quickly toward the true quiet level (Böck 2013, PMC9783232). */
-  if (!above) {
-    bgRMS += (rawRMS > bgRMS ? BG_UP : BG_DOWN) * (rawRMS - bgRMS);
-    bgHi  += (rawHi  > bgHi  ? BG_UP : BG_DOWN) * (rawHi  - bgHi);
-  }
-
-  /* Gate 3: high-band presence window (for dual-mode profiles) */
-  if (analyserHi && rawHi > Math.max(bgHi * HI_MULT, ABS_FLOOR)) {
-    lastHighMs = Date.now();
-  }
-
-  /* Gate 2: frequency-weighted spectral flux — sums positive bin changes,
-     weighting higher bins more (rope snap concentrates in upper range).   */
-  var sf = 0;
-  if (freqBufLo) {
-    analyser.getFloatFrequencyData(freqBufLo);
-    if (prevFreqLo) {
-      var nBins = freqBufLo.length;
-      for (var k = 0; k < nBins; k++) {
-        var diff = Math.max(freqBufLo[k], FREQ_FLOOR) - Math.max(prevFreqLo[k], FREQ_FLOOR);
-        if (diff > 0) sf += diff * (1 + k / nBins);  /* linear freq weight */
-      }
-    }
-    if (!prevFreqLo) prevFreqLo = new Float32Array(freqBufLo.length);
-    prevFreqLo.set(freqBufLo);
-  }
-  /* bgSF tracks quiet-period flux only when signal is below threshold */
-  if (!above) bgSF += (sf > bgSF ? BG_UP : BG_DOWN) * (sf - bgSF);
-  if (sf > bgSF * SF_MULT) lastSlopeHighMs = Date.now();
-
-  /* Re-arm A: peak-decay — re-arm when signal drops to REARM_RATIO of its peak */
-  if (above) {
-    if (rawRMS > peakRmsHit) peakRmsHit = rawRMS;
-    if (aboveThresh && rawRMS < peakRmsHit * REARM_RATIO) {
-      aboveThresh = false;
-      peakRmsHit = rawRMS;
-    }
-  } else {
-    peakRmsHit = 0;
-  }
-
-  /* Re-arm B: time-forced — if stuck above threshold past expected IOI, force re-arm.
-     Handles sustained-signal edge cases at very high BPM.                  */
-  var nowMs = Date.now();
-  if (aboveThresh && (nowMs - lastHit) > Math.max(DEBOUNCE * 1.6, 120)) {
-    aboveThresh = false;
-    peakRmsHit = rawRMS;
-  }
-
-  /* Gate 1 + fire */
-  if (above && !aboveThresh) {
-    var slopeRecent = (nowMs - lastSlopeHighMs) < 300;  /* 300ms window */
-    var highOk = !activeProfile.dual || ((nowMs - lastHighMs) < HIGH_WIN);
-    if (slopeRecent && highOk) registerHit();
-  }
-  aboveThresh = above;
-  updateMeter(dynThresh);
-  rafId = requestAnimationFrame(loop);
-}
-
-/* ── Filter setup ───────────────────────────────────────────── */
-function applyFilters() {
-  if (!hpf || !lpf) return;
-  hpf.frequency.value = activeProfile.low;
-  lpf.frequency.value = activeProfile.high;
-  /* High chain: only connected when profile has hiHigh > 0 */
-  if (hpfHi && lpfHi) {
-    hpfHi.frequency.value = activeProfile.hiLow  || 700;
-    lpfHi.frequency.value = activeProfile.hiHigh || 4000;
-  }
-}
-
-function buildGraph(stream) {
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  var src = audioCtx.createMediaStreamSource(stream);
-
-  /* Low-band chain */
-  hpf = audioCtx.createBiquadFilter(); hpf.type = 'highpass'; hpf.Q.value = 0.9;
-  lpf = audioCtx.createBiquadFilter(); lpf.type = 'lowpass';  lpf.Q.value = 0.9;
-  analyser = audioCtx.createAnalyser();
-  analyser.fftSize = 512;  /* 11.6ms buffer — optimal for sub-10ms rope-slap transients */
-  analyser.smoothingTimeConstant = 0;  /* no browser EMA on FFT data */
-  src.connect(hpf); hpf.connect(lpf); lpf.connect(analyser);
-  freqBufLo  = new Float32Array(analyser.frequencyBinCount);
-  bufTimeLo  = new Float32Array(analyser.fftSize);
-
-  /* High-band chain (always built; used only when profile.dual = true) */
-  hpfHi = audioCtx.createBiquadFilter(); hpfHi.type = 'highpass'; hpfHi.Q.value = 0.9;
-  lpfHi = audioCtx.createBiquadFilter(); lpfHi.type = 'lowpass';  lpfHi.Q.value = 0.9;
-  analyserHi = audioCtx.createAnalyser();
-  analyserHi.fftSize = 512;
-  analyserHi.smoothingTimeConstant = 0;
-  bufTimeHi  = new Float32Array(analyserHi.fftSize);
-  src.connect(hpfHi); hpfHi.connect(lpfHi); lpfHi.connect(analyserHi);
-
-  applyFilters();
-}
-
-/* ── Mic acquisition ────────────────────────────────────────── */
-function startMic(cb) {
-  var c1 = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
-  navigator.mediaDevices.getUserMedia(c1)
-    .then(function(s){ buildGraph(s); cb(null); })
-    .catch(function(){
-      navigator.mediaDevices.getUserMedia({ audio: true })
-        .then(function(s){ buildGraph(s); cb(null); })
-        .catch(function(e){ cb(e); });
-    });
-}
-
-/* ── Start handler ──────────────────────────────────────────── */
-function handleStart() {
-  hideToast();
-  if (state === 'idle' || state === 'done') {
-    confirmed = 0; hasPending = false; aboveThresh = false;
-    dispRMS = 0; rawRMS = 0; bgRMS = 0.02; bgHi = 0.02; bgSF = 0.001; peakRMS = 0;
-    prevFreqLo = null; lastHighMs = 0; lastSlopeHighMs = 0;
-    peakRmsHit = 0; hitHistory = []; DEBOUNCE = 100;
-    lastHit = 0; targetDone = false;
-    clearTimeout(pendingTimer); display();
-  }
-  if (audioCtx) {
-    lastSlopeHighMs = Date.now();  /* pre-warm SF gate so first hit isn't blocked */
-    state = 'running'; setStatus('running'); syncBtns();
-    rafId = requestAnimationFrame(loop); return;
-  }
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showToast('此瀏覽器不支援麥克風 API<br>請改用 Chrome 或 Safari（https://）');
-    return;
-  }
-  if (location.protocol === 'file:') {
-    showToast(
-      '從 <code>file://</code> 開啟，Chrome 封鎖麥克風<br>' +
-      '<code>python3 -m http.server 8000</code><br>' +
-      '然後開 <code>http://localhost:8000</code>'
-    );
-    return;
-  }
-  btnGo.disabled = true;
-  btnGo.textContent = '請求中…';
-  showCentre('請求<br>麥克風…', 'hi');
-  startMic(function(err) {
-    hideCentre();
-    if (err) {
-      btnGo.disabled = false; syncBtns();
-      var n = err.name || '';
-      showToast(
-        n === 'NotAllowedError' || n === 'PermissionDeniedError'
-          ? '🚫 麥克風被拒絕<br>請點 🔒 圖示 → 允許麥克風 → 重新整理'
-          : n === 'NotFoundError'
-            ? '🔇 找不到麥克風裝置'
-            : '⚠️ 麥克風錯誤：' + (err.message || n)
-      );
-      return;
-    }
-    lastSlopeHighMs = Date.now();  /* pre-warm SF gate */
-    state = 'running'; setStatus('running'); syncBtns();
-    rafId = requestAnimationFrame(loop);
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+  var c = audioCtx, t = c.currentTime;
+  [[880,.5,2.5],[1760,.3,1.8],[2640,.2,1.2],[1174,.25,2]].forEach(function (x) {
+    var o = c.createOscillator(), g = c.createGain();
+    o.frequency.value = x[0]; g.gain.setValueAtTime(x[1], t); g.gain.exponentialRampToValueAtTime(.001, t + x[2]);
+    o.connect(g); g.connect(c.destination); o.start(t); o.stop(t + x[2]);
   });
 }
 
-/* ── Button events ────────────────────────────────────────── */
-btnGo.addEventListener('click', handleStart);
+/* ── Audio graph ────────────────────────────────────────────── */
+function send(m) {
+  if (localCore) {
+    if (m.sens) localCore.sens = m.sens;
+    if (m.mute) localCore.mutedUntil = localCore.time() + m.mute;
+    if ('on' in m) localCore.breakRhythm();
+  } else if (node) node.port.postMessage(m);
+}
+var source = null, sink = null, moduleReady = null;
+function detach() {
+  if (!node) return;
+  if (node.port) node.port.onmessage = null; else node.onaudioprocess = null;
+  try { source.disconnect(node); node.disconnect(); } catch (e) {}
+  node = null; localCore = null;
+}
+function attachDetector() {
+  var ctx = audioCtx;
+  function wire(n) { detach(); node = n; source.connect(n); n.connect(sink); }
+  function fallback() {                                    /* browsers without AudioWorklet */
+    var n = ctx.createScriptProcessor(1024, 1, 1), c = new RopeCore(ctx.sampleRate, coreConfig());
+    wire(n); localCore = c;
+    n.onaudioprocess = function (e) {
+      if (state !== 'running') return;
+      var x = new Float32Array(e.inputBuffer.getChannelData(0));
+      c.process(x); var s = snapshot(c); s.pcm = x; onSnapshot(s);
+    };
+  }
+  if (!ctx.audioWorklet) { fallback(); return Promise.resolve(); }
+  if (!moduleReady) {
+    var url = URL.createObjectURL(new Blob([workletSource()], { type: 'text/javascript' }));
+    moduleReady = ctx.audioWorklet.addModule(url).then(function () { URL.revokeObjectURL(url); });
+  }
+  return moduleReady.then(function () {
+    if (ctx !== audioCtx) return;
+    var n = new AudioWorkletNode(ctx, 'rope', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit', processorOptions: coreConfig() });
+    wire(n);
+    n.port.onmessage = function (e) { if (n === node) onSnapshot(e.data); };
+    if (state === 'paused') send({ on: false });
+  }, function () { if (ctx === audioCtx) fallback(); });
+}
+function closeAudio() {
+  detach(); session++;
+  if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
+  if (audioCtx) audioCtx.close().catch(function () {});
+  audioCtx = stream = source = sink = moduleReady = null;
+  if (wakeLock) { wakeLock.release().catch(function () {}); wakeLock = null; }
+}
+function keepAwake() {
+  if (!navigator.wakeLock || state !== 'running') return;
+  navigator.wakeLock.request('screen').then(function (w) { if (state === 'running') wakeLock = w; else w.release(); }, function () {});
+}
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState !== 'visible' || state !== 'running') return;
+  if (audioCtx && audioCtx.state !== 'running') audioCtx.resume();
+  keepAwake();
+});
 
-btnHold.addEventListener('click', function() {
+function micFailed(err) {
+  closeAudio(); hideCentre(); setState('idle'); display();
+  var n = err && err.name || '';
+  showToast(n === 'NotAllowedError' ? '🚫 麥克風被拒絕<br>請點 🔒 圖示 → 允許麥克風 → 重新整理'
+    : n === 'NotFoundError' ? '🔇 找不到麥克風裝置' : '⚠️ 麥克風無法啟動（' + (n || '未知錯誤') + '）');
+}
+
+/* ── Buttons ────────────────────────────────────────────────── */
+var FILE_HELP = '⚠️ 直接開啟檔案時，瀏覽器可能封鎖麥克風<br>請用 <code>python3 -m http.server 8000</code><br>再開 <code>http://localhost:8000</code>';
+
+btnGo.addEventListener('click', function () {
+  hideToast();
+  if (state === 'paused') { setState('running'); audioCtx.resume(); send({ on: true }); keepAwake(); display(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast(location.protocol === 'file:' ? FILE_HELP : '此瀏覽器不支援麥克風<br>請改用 Chrome 或 Safari（https://）'); return;
+  }
+  base = dropped = 0; settledAt = -9; snap = null; targetDone = false; rec = []; recLen = 0;
+  setState('starting'); showCentre('請求<br>麥克風…', 'hi');
+  /* created inside the tap, otherwise iOS leaves the context suspended */
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  audioCtx.resume();
+  var mine = ++session;
+  /* the browser's voice processing erases rope clicks, so ask for the raw signal */
+  navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } })
+    .then(function (s) {
+      if (mine !== session) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+      stream = s; recRate = audioCtx.sampleRate;
+      source = audioCtx.createMediaStreamSource(s);
+      sink = audioCtx.createGain(); sink.gain.value = 0; sink.connect(audioCtx.destination);
+      s.getTracks()[0].onended = function () { finish(); showToast('🎤 麥克風已中斷，計數已停止', 'warn'); };
+      return attachDetector().then(function () { hideCentre(); setState('running'); keepAwake(); display(); });
+    }).catch(micFailed);
+});
+btnHold.addEventListener('click', function () {
   if (state !== 'running') return;
-  cancelAnimationFrame(rafId); clearPending();
-  prevFreqLo = null; hitHistory = []; peakRmsHit = 0;
-  state = 'paused'; display(); setStatus('paused'); syncBtns();
-  elMeter.style.width = '0%'; elMeterPc.textContent = '–';
+  settleLast(); send({ on: false }); setState('paused'); if (snap) { snap.tentative = 0; snap.locked = false; } display();
 });
+function finish() {
+  if (state !== 'running' && state !== 'paused') return;
+  settleLast(); closeAudio(); setState('done'); display();
+}
+btnEnd.addEventListener('click', finish);
+elSens.addEventListener('input', function () { elSensVal.textContent = sens().toFixed(1); send({ sens: sens() }); });
+elTarget.addEventListener('input', function () { targetDone = target() > 0 && shown() >= target(); display(); });
 
-btnEnd.addEventListener('click', function() {
-  if (state === 'idle') return;
-  cancelAnimationFrame(rafId); clearPending();
-  state = 'done'; aboveThresh = false; dispRMS = 0; rawRMS = 0;
-  prevFreqLo = null; hitHistory = []; peakRmsHit = 0; DEBOUNCE = 100;
-  display(); setStatus('done'); syncBtns();
-  elMeter.style.width = '0%'; elMeterPc.textContent = '–';
+/* ═══ RECORDING TEST ═════════════════════════════════════════════
+   Runs a recording through the very same detector. Nothing is uploaded. */
+function keepAudio(pcm) {
+  rec.push(pcm); recLen += pcm.length;
+  while (recLen > REC_SECONDS * recRate) recLen -= rec.shift().length;
+}
+function wavBlob() {
+  var v = new DataView(new ArrayBuffer(44 + recLen * 2)), o = 44, i, j, x;
+  function s(at, t) { for (var k = 0; k < t.length; k++) v.setUint8(at + k, t.charCodeAt(k)); }
+  s(0, 'RIFF'); v.setUint32(4, 36 + recLen * 2, true); s(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, recRate, true); v.setUint32(28, recRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); s(36, 'data'); v.setUint32(40, recLen * 2, true);
+  for (i = 0; i < rec.length; i++) for (j = 0; j < rec[i].length; j++, o += 2) {
+    x = Math.max(-1, Math.min(1, rec[i][j])); v.setInt16(o, x * 32767, true);
+  }
+  return new Blob([v.buffer], { type: 'audio/wav' });
+}
+$('freqBadge').textContent = activeProfile.hz;
+$('btnTest').addEventListener('click', function () {
+  $('btnSave').disabled = !recLen;
+  $('btnSave').textContent = recLen ? '下載剛才的錄音（' + Math.round(recLen / recRate) + ' 秒）' : '下載剛才的錄音（尚無）';
+  $('testPanel').style.display = 'flex';
 });
-
-elMultSl.addEventListener('input', function() {
-  elMultVal.textContent = parseFloat(elMultSl.value).toFixed(1) + '×';
+$('testClose').addEventListener('click', function () { $('testPanel').style.display = 'none'; });
+$('btnSave').addEventListener('click', function () {
+  var a = document.createElement('a'); a.href = URL.createObjectURL(wavBlob());
+  a.download = 'jump-rope.wav'; a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
 });
-elTarget.addEventListener('input', function() { targetDone = false; display(); });
+$('testFile').addEventListener('change', function () {
+  var f = this.files[0], out = $('testResult'); this.value = '';
+  if (!f) return;
+  out.textContent = '分析中…';
+  f.arrayBuffer().then(function (buf) {
+    var C = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    return new Promise(function (ok, no) { new C(1, 1, 48000).decodeAudioData(buf, ok, no); });
+  }).then(function (ab) {
+    var x = ab.getChannelData(0), c = new RopeCore(ab.sampleRate, coreConfig()), i = 0;
+    (function part() {
+      var end = Math.min(x.length, i + ab.sampleRate * 10);
+      c.process(x.subarray(i, end)); i = end;
+      if (i < x.length) { out.textContent = '分析中… ' + Math.round(i / x.length * 100) + '%'; setTimeout(part); return; }
+      c.process(new Float32Array(9600));                   /* let the last sound finish */
+      var iv = c.hits.slice(1).map(function (t, k) { return t - c.hits[k]; }).sort(function (a, b) { return a - b; });
+      out.textContent = '偵測到 ' + c.total + ' 次' + (iv.length ? '，約每分鐘 ' + Math.round(60 / iv[iv.length >> 1]) + ' 次' : '') +
+        (c.inferred ? '。其中 ' + c.inferred + ' 次被雜音蓋住，依節奏補上' : '') + '。錄音 ' + ab.duration.toFixed(0) + ' 秒，模式「' + activeProfile.label + '」，靈敏度 ' + sens().toFixed(1) + '。';
+    })();
+  }).catch(function () { out.textContent = '無法讀取這個檔案，請改用 m4a、mp3 或 wav。'; });
+});
 
 /* ── Init ────────────────────────────────────────────────── */
-setStatus('idle'); syncBtns(); display();
-setTimeout(function(){ _ringPx = 0; fitCount(0); }, 50);
-
-if (location.protocol === 'file:') {
-  showToast(
-    '⚠️ 從 <code>file://</code> 開啟，Chrome 封鎖麥克風<br>' +
-    '請用：<code>python3 -m http.server 8000</code><br>' +
-    '再以 <code>http://localhost:8000</code> 開啟'
-  );
-}
+setState('idle'); display();
+setTimeout(function () { _ringPx = 0; display(); }, 50);
+if (location.protocol === 'file:') showToast(FILE_HELP);
 </script>
 </body>
 </html>
